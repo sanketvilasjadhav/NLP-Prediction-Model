@@ -1,0 +1,227 @@
+# Judicial AI Platform - NLP Prediction and Summarization Model
+# Designed for Google Colab
+# FINAL VERSION: Please upload 'kaggle.json' before running.
+
+# ==============================================================================
+# SECTION 1: INSTALLING NECESSARY LIBRARIES
+# ==============================================================================
+print("SECTION 1: Installing libraries...")
+!pip install kaggle --quiet
+!pip install transformers sentencepiece --quiet
+!pip install scikit-learn nltk --quiet
+print("Library installation complete.")
+
+# ==============================================================================
+# SECTION 2: SETUP KAGGLE API AND DOWNLOAD DATASET
+# ==============================================================================
+print("\nSECTION 2: Setting up Kaggle API and downloading dataset...")
+
+import os
+import pandas as pd
+
+# This check is crucial. It looks for the file you need to upload.
+if not os.path.exists('kaggle.json'):
+    print("❌ FATAL ERROR: 'kaggle.json' not found.")
+    print("Please follow the instructions to upload your Kaggle API key and then run this cell again.")
+else:
+    # Setup Kaggle directory and permissions
+    !mkdir -p ~/.kaggle
+    !cp kaggle.json ~/.kaggle/
+    !chmod 600 ~/.kaggle/kaggle.json
+    print("✅ Kaggle API setup complete.")
+
+    # Download the dataset from Kaggle
+    print("Downloading dataset (this may take a few moments)...")
+    !kaggle datasets download -d vanga/indian-supreme-court-judgments -f 'Indian Supreme Court Judgments.zip' --force
+
+    # Unzip the downloaded file
+    !unzip -q 'Indian Supreme Court Judgments.zip' -d 'judgments_data'
+    print("✅ Dataset downloaded and unzipped successfully.")
+
+
+# ==============================================================================
+# SECTION 3: LOAD AND PREPROCESS THE DATA
+# ==============================================================================
+print("\nSECTION 3: Loading and preprocessing data...")
+
+# Initialize empty dataframes to prevent errors if loading fails
+df = pd.DataFrame()
+df_balanced = pd.DataFrame()
+
+try:
+    # Attempt to load the CSV file
+    df = pd.read_csv('judgments_data/all_judgments.csv')
+    print("✅ Dataset loaded successfully.")
+    print("Original data shape:", df.shape)
+
+    # --- Data Cleaning and Feature Engineering ---
+    df.dropna(subset=['judgment_text'], inplace=True)
+
+    # Function to create a simple label (1 for 'allowed', 0 for 'dismissed')
+    def label_outcome(text):
+        text_lower = text.lower()
+        if 'appeal allowed' in text_lower or 'appeal is allowed' in text_lower:
+            return 1
+        elif 'appeal dismissed' in text_lower or 'appeal is dismissed' in text_lower:
+            return 0
+        else:
+            return -1 # Mark as uncertain
+
+    df['outcome'] = df['judgment_text'].apply(label_outcome)
+    df_filtered = df[df['outcome'] != -1].copy()
+
+    if not df_filtered.empty:
+        # Balance the dataset to ensure the model isn't biased
+        min_class_size = df_filtered['outcome'].value_counts().min()
+        df_balanced = pd.concat([
+            df_filtered[df_filtered['outcome'] == 1].sample(min_class_size, random_state=42),
+            df_filtered[df_filtered['outcome'] == 0].sample(min_class_size, random_state=42)
+        ])
+        print("Filtered and balanced data shape:", df_balanced.shape)
+        print("Class distribution:\n", df_balanced['outcome'].value_counts())
+    else:
+        print("⚠️ Warning: No clear 'allowed' or 'dismissed' cases found for labeling.")
+
+except FileNotFoundError:
+    print("❌ ERROR: Dataset file 'all_judgments.csv' not found. The download in Section 2 likely failed because of the API key issue.")
+
+
+# ==============================================================================
+# SECTION 4: NLP TEXT PREPROCESSING
+# ==============================================================================
+print("\nSECTION 4: Preprocessing text...")
+
+import re
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+
+if not df_balanced.empty:
+    # Download necessary NLTK components
+    nltk.download('punkt', quiet=True)
+    nltk.download('stopwords', quiet=True)
+    nltk.download('wordnet', quiet=True)
+
+    lemmatizer = WordNetLemmatizer()
+    stop_words = set(stopwords.words('english'))
+
+    def preprocess_text(text):
+        if not isinstance(text, str): return ""
+        text = text.lower() # Lowercase
+        text = re.sub(r'[^a-z\s]', '', text) # Remove punctuation/numbers
+        tokens = text.split() # Tokenize
+        tokens = [word for word in tokens if word not in stop_words] # Remove stopwords
+        tokens = [lemmatizer.lemmatize(word) for word in tokens] # Lemmatize
+        return ' '.join(tokens)
+
+    print("Starting text preprocessing on a sample of the data...")
+    # Use a sample for faster processing
+    sample_df = df_balanced.sample(n=min(2000, len(df_balanced)), random_state=42)
+    sample_df['processed_text'] = sample_df['judgment_text'].apply(preprocess_text)
+    print("✅ Text preprocessing complete.")
+else:
+    print("Skipping text preprocessing because data was not loaded.")
+
+
+# ==============================================================================
+# SECTION 5: FEATURE EXTRACTION AND MODEL TRAINING
+# ==============================================================================
+print("\nSECTION 5: Training prediction model...")
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report
+import joblib
+
+if 'sample_df' in locals() and not sample_df.empty:
+    # Convert text to numerical vectors
+    tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2))
+    X = tfidf.fit_transform(sample_df['processed_text']).toarray()
+    y = sample_df['outcome']
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    print("Training the hybrid prediction model...")
+    # Create a hybrid model
+    lr = LogisticRegression(solver='liblinear', random_state=42)
+    rf = RandomForestClassifier(n_estimators=100, random_state=42)
+    hybrid_model = VotingClassifier(estimators=[('lr', lr), ('rf', rf)], voting='soft')
+    hybrid_model.fit(X_train, y_train)
+    print("✅ Model training complete.")
+
+    # Evaluate the model's performance
+    y_pred = hybrid_model.predict(X_test)
+    print("\n--- Model Evaluation ---")
+    print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+    print("\nClassification Report:")
+    print(classification_report(y_test, y_pred, target_names=["Appeal Dismissed", "Appeal Allowed"]))
+
+    # Save the trained model and vectorizer for later use
+    joblib.dump((hybrid_model, tfidf), 'judicial_prediction_model.pkl')
+    print("\n✅ Model and vectorizer saved to 'judicial_prediction_model.pkl'")
+else:
+    print("Skipping model training because data was not preprocessed.")
+
+
+# ==============================================================================
+# SECTION 6: TEXT SUMMARIZATION
+# ==============================================================================
+print("\nSECTION 6: Setting up summarization pipeline...")
+from transformers import pipeline
+
+try:
+    # Load a pre-trained summarization model
+    summarizer = pipeline("summarization", model="facebook/bart-large-cnn")
+    print("✅ Summarization pipeline ready.")
+except Exception as e:
+    print(f"❌ Could not load summarizer. Error: {e}")
+    summarizer = None
+
+def get_summary(text, max_len=150, min_len=50):
+    if summarizer is None: return "Summarizer not available."
+    try:
+        summary = summarizer(text, max_length=max_len, min_length=min_len, do_sample=False)
+        return summary[0]['summary_text']
+    except Exception as e:
+        return f"Could not summarize text. Error: {e}"
+
+# ==============================================================================
+# SECTION 7: FINAL PREDICTION AND DEMONSTRATION FUNCTION
+# ==============================================================================
+print("\nSECTION 7: Defining final prediction function...")
+
+def predict_and_summarize_case(case_text):
+    try:
+        model, tfidf_vectorizer = joblib.load('judicial_prediction_model.pkl')
+    except FileNotFoundError:
+        return "Error: Model not found. Please run training section first.", ""
+
+    processed_input = preprocess_text(case_text)
+    vectorized_input = tfidf_vectorizer.transform([processed_input]).toarray()
+    probability = model.predict_proba(vectorized_input)[0][1] # Probability of 'Appeal Allowed'
+    prediction = "Appeal Likely to be Allowed" if probability > 0.5 else "Appeal Likely to be Dismissed"
+    summary = get_summary(case_text)
+    result = f"Prediction: {prediction}\nProbability of Appeal being Allowed: {probability:.2%}"
+    return result, summary
+
+print("✅ Prediction function is ready.")
+
+# --- Final Demonstration ---
+print("\n\n--- FINAL DEMONSTRATION ---")
+if not df.empty:
+    print("Analyzing a new case from the original dataset...")
+    try:
+        # Select a random case to test the full pipeline
+        new_case = df['judgment_text'].iloc[100]
+        prediction_result, case_summary = predict_and_summarize_case(new_case)
+        print("\nGenerated Summary:")
+        print(case_summary)
+        print("\nPrediction Result:")
+        print(prediction_result)
+    except Exception as e:
+        print(f"An error occurred during final demonstration: {e}")
+else:
+    print("Skipping final demonstration because the initial dataset was not loaded.")
+
