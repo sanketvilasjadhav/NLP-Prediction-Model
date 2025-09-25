@@ -1,0 +1,268 @@
+# Judicial AI Platform - NLP Prediction and Summarization Model
+# Designed for Google Colab
+
+# ==============================================================================
+# SECTION 1: INSTALLING NECESSARY LIBRARIES
+# ==============================================================================
+# We need to install specific libraries for handling datasets, NLP, and machine learning.
+# - kaggle: To download the dataset directly from Kaggle.
+# - transformers & sentencepiece: For using advanced NLP models (summarization).
+# - scikit-learn, nltk: For text processing and building the prediction model.
+
+!pip install kaggle --quiet
+!pip install transformers sentencepiece --quiet
+!pip install scikit-learn nltk --quiet
+
+# ==============================================================================
+# SECTION 2: SETUP KAGGLE API AND DOWNLOAD DATASET
+# ==============================================================================
+# To download data from Kaggle, you need to upload your 'kaggle.json' API key file.
+# 1. Go to your Kaggle account -> Settings -> API -> Create New API Token.
+# 2. This will download 'kaggle.json'.
+# 3. Upload it using the file explorer on the left side of your Colab notebook.
+
+import os
+import pandas as pd
+
+# Setup Kaggle directory
+!mkdir -p ~/.kaggle
+!cp kaggle.json ~/.kaggle/
+!chmod 600 ~/.kaggle/kaggle.json
+
+print("Kaggle API setup complete.")
+
+# Download the "Indian Supreme Court Judgments" dataset.
+# We're choosing this one as it's comprehensive.
+print("Downloading dataset...")
+!kaggle datasets download -d vanga/indian-supreme-court-judgments -f 'Indian Supreme Court Judgments.zip' --force
+
+# Unzip the dataset
+!unzip -q 'Indian Supreme Court Judgments.zip' -d 'judgments_data'
+print("Dataset downloaded and unzipped successfully.")
+
+
+# ==============================================================================
+# SECTION 3: LOAD AND PREPROCESS THE DATA
+# ==============================================================================
+# Now, we'll load the data into a pandas DataFrame and clean it up.
+# For this model, we'll simplify the problem: we'll try to predict if a
+# case is "appealed" or "dismissed" based on the judgment text.
+# This is a proxy for a 'guilty'/'not guilty' style prediction.
+
+try:
+    df = pd.read_csv('judgments_data/all_judgments.csv')
+    print("Dataset loaded successfully.")
+    print("Original data shape:", df.shape)
+
+    # --- Data Cleaning and Feature Engineering ---
+    # Drop rows with missing text, which are crucial for our analysis
+    df.dropna(subset=['judgment_text'], inplace=True)
+
+    # Let's create a simplified target variable. We'll look for keywords in the text.
+    # This is a common technique when explicit labels aren't available.
+    def label_outcome(text):
+        text_lower = text.lower()
+        if 'appeal allowed' in text_lower or 'appeal is allowed' in text_lower:
+            return 1  # Represents "Appeal Allowed"
+        elif 'appeal dismissed' in text_lower or 'appeal is dismissed' in text_lower:
+            return 0  # Represents "Appeal Dismissed"
+        else:
+            return -1 # Represents "Other/Uncertain"
+
+    df['outcome'] = df['judgment_text'].apply(label_outcome)
+
+    # Filter out the uncertain cases to create a cleaner dataset for this example
+    df_filtered = df[df['outcome'] != -1].copy()
+
+    # Balance the dataset to avoid bias
+    min_class_size = df_filtered['outcome'].value_counts().min()
+    df_balanced = pd.concat([
+        df_filtered[df_filtered['outcome'] == 1].sample(min_class_size, random_state=42),
+        df_filtered[df_filtered['outcome'] == 0].sample(min_class_size, random_state=42)
+    ])
+
+    print("Filtered and balanced data shape:", df_balanced.shape)
+    print("Class distribution:\n", df_balanced['outcome'].value_counts())
+
+except FileNotFoundError:
+    print("Error: Dataset file not found. Please ensure the download step was successful.")
+    df_balanced = pd.DataFrame() # Create empty dataframe to avoid further errors
+
+
+# ==============================================================================
+# SECTION 4: NLP TEXT PREPROCESSING
+# ==============================================================================
+# This is a critical step to convert raw text into a format ML models can understand.
+# We will:
+# 1. Convert text to lowercase.
+# 2. Remove punctuation and numbers.
+# 3. Remove common English "stopwords" (like 'the', 'a', 'is').
+# 4. Lemmatize words (e.g., 'running' -> 'run').
+
+import re
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+
+# Download required NLTK data
+nltk.download('punkt', quiet=True)
+nltk.download('stopwords', quiet=True)
+nltk.download('wordnet', quiet=True)
+
+lemmatizer = WordNetLemmatizer()
+stop_words = set(stopwords.words('english'))
+
+def preprocess_text(text):
+    """Cleans and prepares text data for NLP models."""
+    if not isinstance(text, str):
+        return ""
+    # 1. Lowercase
+    text = text.lower()
+    # 2. Remove punctuation and numbers
+    text = re.sub(r'[^a-z\s]', '', text)
+    # 3. Tokenize and remove stopwords
+    tokens = text.split()
+    tokens = [word for word in tokens if word not in stop_words]
+    # 4. Lemmatize
+    tokens = [lemmatizer.lemmatize(word) for word in tokens]
+    return ' '.join(tokens)
+
+
+if not df_balanced.empty:
+    print("Starting text preprocessing...")
+    # Apply the preprocessing function to our judgment text
+    # We'll use a sample for faster processing in this example
+    sample_df = df_balanced.sample(n=2000, random_state=42) # Using 2000 samples
+    sample_df['processed_text'] = sample_df['judgment_text'].apply(preprocess_text)
+    print("Text preprocessing complete.")
+    print("Sample processed text:\n", sample_df['processed_text'].iloc[0][:500])
+
+
+# ==============================================================================
+# SECTION 5: FEATURE EXTRACTION AND MODEL TRAINING (THE PREDICTION ENGINE)
+# ==============================================================================
+# We'll convert the processed text into numerical vectors using TF-IDF.
+# Then, we'll train a hybrid model (Voting Classifier) to predict the outcome.
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, classification_report
+import joblib
+
+if not 'sample_df' not in locals() and not sample_df.empty:
+    # --- Feature Extraction (TF-IDF) ---
+    print("Extracting features using TF-IDF...")
+    tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2)) # Use top 5000 features and consider word pairs
+    X = tfidf.fit_transform(sample_df['processed_text']).toarray()
+    y = sample_df['outcome']
+    print("Feature extraction complete. Shape of X:", X.shape)
+
+    # --- Train-Test Split ---
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    # --- Hybrid Model Training ---
+    print("Training the hybrid prediction model...")
+    lr = LogisticRegression(solver='liblinear', random_state=42)
+    rf = RandomForestClassifier(n_estimators=100, random_state=42)
+
+    # The VotingClassifier combines predictions from both models
+    hybrid_model = VotingClassifier(estimators=[('lr', lr), ('rf', rf)], voting='soft')
+    hybrid_model.fit(X_train, y_train)
+    print("Model training complete.")
+
+    # --- Evaluation ---
+    y_pred = hybrid_model.predict(X_test)
+    y_pred_proba = hybrid_model.predict_proba(X_test)[:, 1] # Probability of "Appeal Allowed"
+
+    print("\n--- Model Evaluation ---")
+    print(f"Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+    print("\nClassification Report:")
+    print(classification_report(y_test, y_pred, target_names=["Appeal Dismissed", "Appeal Allowed"]))
+
+    # --- Save the Model and Vectorizer ---
+    joblib.dump((hybrid_model, tfidf), 'judicial_prediction_model.pkl')
+    print("\nModel and TF-IDF vectorizer saved to 'judicial_prediction_model.pkl'")
+
+
+# ==============================================================================
+# SECTION 6: TEXT SUMMARIZATION
+# ==============================================================================
+# Here, we use a pre-trained model from Hugging Face to summarize long legal texts.
+# This is useful for judges to get a quick overview of arguments or judgments.
+
+from transformers import pipeline
+
+print("\nSetting up the summarization pipeline...")
+# Using a model fine-tuned for summarization
+summarizer = pipeline("summarization", model="facebook/bart-large-cnn")
+print("Summarization pipeline ready.")
+
+def get_summary(text, max_len=150, min_len=50):
+    """Generates a summary for a given text."""
+    try:
+        summary = summarizer(text, max_length=max_len, min_length=min_len, do_sample=False)
+        return summary[0]['summary_text']
+    except Exception as e:
+        return f"Could not summarize text. Error: {e}"
+
+
+if not df_balanced.empty:
+    # --- Example of Summarization ---
+    original_text_example = df_balanced['judgment_text'].iloc[10] # Take a random case
+    print("\n--- Summarization Example ---")
+    print("\nOriginal Text (first 500 characters):")
+    print(original_text_example[:500])
+
+    print("\n\nGenerated Summary:")
+    summary_text = get_summary(original_text_example)
+    print(summary_text)
+
+
+# ==============================================================================
+# SECTION 7: PUTTING IT ALL TOGETHER - A PREDICTION FUNCTION
+# ==============================================================================
+# This function simulates how the platform would use the trained model on new data.
+
+def predict_and_summarize_case(case_text):
+    """
+    Takes raw case text, preprocesses it, predicts the outcome,
+    and generates a summary.
+    """
+    # 1. Load the saved model and vectorizer
+    try:
+        model, tfidf_vectorizer = joblib.load('judicial_prediction_model.pkl')
+    except FileNotFoundError:
+        return "Error: Model file not found. Please run the training section first.", ""
+
+    # 2. Preprocess the input text
+    processed_input = preprocess_text(case_text)
+
+    # 3. Vectorize the text
+    vectorized_input = tfidf_vectorizer.transform([processed_input]).toarray()
+
+    # 4. Predict probability
+    probability = model.predict_proba(vectorized_input)[0][1] # Prob of class 1 (Appeal Allowed)
+
+    # 5. Get a human-readable prediction
+    prediction = "Appeal Likely to be Allowed" if probability > 0.5 else "Appeal Likely to be Dismissed"
+
+    # 6. Summarize the text
+    summary = get_summary(case_text)
+
+    result = f"Prediction: {prediction}\nProbability of Appeal being Allowed: {probability:.2%}"
+    return result, summary
+
+# --- Final Example ---
+print("\n\n--- FINAL DEMONSTRATION ---")
+# Let's test with a new, unseen case from our original dataframe
+if not df.empty:
+    new_case = df['judgment_text'].iloc[50] # An arbitrary case from the full dataset
+    prediction_result, case_summary = predict_and_summarize_case(new_case)
+
+    print("Analyzing a new case...")
+    print("\nGenerated Summary:")
+    print(case_summary)
+    print("\nPrediction Result:")
+    print(prediction_result)
